@@ -1,0 +1,107 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use Poczta\Config\ConfigException;
+use Poczta\Config\ConfigLoader;
+use Poczta\Database\Database;
+use Poczta\Database\Migrator;
+
+$root = dirname(__DIR__);
+require $root . '/vendor/autoload.php';
+
+$commands = [
+    'config:check' => 'Sprawdza plik .env i pokazuje skrzynki z harmonogramem',
+    'db:migrate' => 'Tworzy lub aktualizuje tabele w bazie danych',
+    'password:hash' => 'Generuje UI_PASSWORD_HASH dla hasła do panelu',
+];
+
+$command = $argv[1] ?? 'help';
+
+try {
+    exit(match ($command) {
+        'config:check' => configCheck($root),
+        'db:migrate' => dbMigrate($root),
+        'password:hash' => passwordHash(),
+        default => help($commands),
+    });
+} catch (ConfigException $e) {
+    fwrite(STDERR, $e->getMessage() . "\n");
+    exit(2);
+}
+
+function configCheck(string $root): int
+{
+    $config = ConfigLoader::fromDirectory($root);
+
+    echo "Konfiguracja poprawna.\n\n";
+    echo "Strefa czasowa:     {$config->timezone->getName()}\n";
+    echo "Domyślna godzina:   {$config->defaultCheckTime->format()}\n";
+    echo "Powiadomienia do:   {$config->notifyTo}\n";
+    echo "Baza danych:        {$config->database->driver}\n\n";
+
+    foreach ($config->mailboxes as $mb) {
+        $times = implode(', ', array_map(fn ($t) => $t->format(), $mb->allTimes()));
+        $folders = implode(', ', $mb->folders) . match ($mb->spamFolder) {
+            null => '',
+            'auto' => ' + spam (wykrywany automatycznie)',
+            default => " + spam ({$mb->spamFolder})",
+        };
+        $notify = $mb->notify->isSeparate()
+            ? "osobno (tytuł: \"{$mb->localPart()}\")"
+            : "w grupie \"{$mb->notify->group}\"";
+
+        echo "[{$mb->key}] {$mb->address}\n";
+        echo "    serwer:        {$mb->host}:{$mb->port} ({$mb->encryption->value})\n";
+        echo "    godziny:       $times\n";
+        echo "    foldery:       $folders\n";
+        echo "    powiadomienia: $notify\n";
+    }
+
+    return 0;
+}
+
+function dbMigrate(string $root): int
+{
+    $config = ConfigLoader::fromDirectory($root);
+    $done = (new Migrator(Database::connect($config->database), $root . '/migrations'))->migrate();
+
+    echo $done === [] ? "Baza jest aktualna.\n" : 'Zastosowano migracje: ' . implode(', ', $done) . "\n";
+
+    return 0;
+}
+
+function passwordHash(): int
+{
+    if (function_exists('readline') && stream_isatty(STDIN)) {
+        system('stty -echo');
+        echo 'Hasło: ';
+        $password = trim((string) fgets(STDIN));
+        system('stty echo');
+        echo "\n";
+    } else {
+        $password = trim((string) fgets(STDIN));
+    }
+
+    if ($password === '') {
+        fwrite(STDERR, "Hasło nie może być puste.\n");
+
+        return 1;
+    }
+
+    echo "Wklej do .env (w apostrofach):\n";
+    echo "UI_PASSWORD_HASH='" . password_hash($password, PASSWORD_DEFAULT) . "'\n";
+
+    return 0;
+}
+
+function help(array $commands): int
+{
+    echo "Użycie: php bin/poczta <polecenie>\n\nPolecenia:\n";
+    foreach ($commands as $name => $description) {
+        printf("  %-15s %s\n", $name, $description);
+    }
+
+    return 0;
+}
